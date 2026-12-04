@@ -35,7 +35,7 @@ function fakeChild(): FakeChild {
   child.stdin = new PassThrough();
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
-  child.exitCode = 0;
+  child.exitCode = null;
   child.signalCode = null;
   child.kill = vi.fn();
   return child;
@@ -55,7 +55,7 @@ describe('ClaudeAdapter system prompt wiring', () => {
     adapter.run({ runId: 'r1', prompt: 'hi', cwd: '/tmp' });
 
     // The prompt goes via stdin, never argv (cmd.exe would mangle it on Windows).
-    expect(await readAll(child.stdin)).toBe('hi');
+    expect(parseStreamUser(await readLine(child.stdin))).toBe('hi');
     expect(systemPromptFileContent()).toBe(
       buildBridgeSystemPrompt({ openId: 'ou_bot_self', name: 'Bridge' }),
     );
@@ -68,7 +68,7 @@ describe('ClaudeAdapter system prompt wiring', () => {
 
     adapter.run({ runId: 'r1', prompt: 'hi', cwd: '/tmp' });
 
-    expect(await readAll(child.stdin)).toBe('hi');
+    expect(parseStreamUser(await readLine(child.stdin))).toBe('hi');
     expect(systemPromptFileContent()).toBe(buildBridgeSystemPrompt(undefined));
   });
 
@@ -114,6 +114,22 @@ describe('CodexAdapter system prompt wiring', () => {
     expect(stdin).toBe(prefixBridgeSystemPrompt('hi', undefined));
   });
 });
+
+function parseStreamUser(line: string): string {
+  const parsed = JSON.parse(line.trim()) as {
+    message?: { content?: Array<{ type?: string; text?: string }> };
+  };
+  return parsed.message?.content?.[0]?.text ?? '';
+}
+
+async function readLine(stream: PassThrough): Promise<string> {
+  let buf = '';
+  for await (const chunk of stream) {
+    buf += chunk.toString();
+    if (buf.includes(String.fromCharCode(10))) break;
+  }
+  return buf;
+}
 
 async function readAll(stream: PassThrough): Promise<string> {
   const chunks: Buffer[] = [];

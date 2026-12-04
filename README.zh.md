@@ -349,6 +349,17 @@ export default createAdapter;
 
 模块不存在、工厂函数不合法、或者 adapter 抛错，都会降级为空操作——遥测永远不会阻止 bridge 启动，也不会打断日志。
 
+## 插队（同一会话内注入）
+
+默认仍是「同一会话串行」：run 进行中到达的消息会排队，等本轮结束再处理。本 fork 增加了插队：
+
+- 当前 run 仍在运行时，新消息通过 stream-json 输入**直接注入同一个会话**，不新建 session，也不等本轮结束；
+- 每个 run 最多注入 10 条，超出后回退到原有排队逻辑；
+- 只对支持 `inject` 的适配器生效（目前 Claude Code；Codex 仍走排队）；
+- `/stop` 停当前任务；`/stop all` 停全部（管理员）；`/stop <n>` 停第 n 个运行中的任务（管理员）。
+
+> 本仓库 fork 自 [zarazhangrui/feishu-claude-code-bridge](https://github.com/zarazhangrui/feishu-claude-code-bridge)，遵循 MIT 许可。
+
 ## 许可
 
 [MIT](./LICENSE)

@@ -75,6 +75,9 @@ import {
   finalAnswerOnlyState,
 } from './cot';
 
+// 插队（interjection）计数：同一个 run 最多注入 10 条，超出回退到 pending 队列
+const injectedCounts = new WeakMap<object, number>();
+
 const DEBOUNCE_MS = 600;
 const STREAM_TERMINAL_GRACE_MS = 3000;
 const REACTION_CLEANUP_GRACE_MS = 1000;
@@ -781,6 +784,26 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     const dropped = pending.cancel(scope);
     log.info('intake', 'command', { scope, droppedPending: dropped.length });
     return;
+  }
+
+  // 插队：当前 run 还在跑且适配器支持 inject 时，把这条消息直接注入同一会话，
+  // 不新建 session、不排队到本轮结束。每个 run 最多注入 10 条，超出回退到 pending。
+  const activeRun = activeRuns.get(scope);
+  if (activeRun && !activeRun.interrupted && activeRun.run.inject) {
+    const injected = injectedCounts.get(activeRun.run) ?? 0;
+    if (injected < 10) {
+      const injectPrompt = buildPrompt([emsg], [], [], [], channel.botIdentity, undefined);
+      if (activeRun.run.inject(injectPrompt)) {
+        injectedCounts.set(activeRun.run, injected + 1);
+        log.info('intake', 'injected', {
+          scope,
+          runId: activeRun.run.runId,
+          injected: injected + 1,
+          msgId: emsg.messageId,
+        });
+        return;
+      }
+    }
   }
 
   const size = pending.push(scope, emsg);

@@ -847,19 +847,51 @@ function formatOwnerState(ctx: CommandContext): string {
 }
 
 async function handleStop(args: string, ctx: CommandContext): Promise<void> {
-  const targetScope = args.trim();
-  if (targetScope && !canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok) {
+  const target = args.trim();
+  const admin = canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok;
+
+  if (target.toLowerCase() === 'all') {
+    if (!admin) {
+      await reply(ctx, '❌ 停止全部任务仅管理员可用。');
+      return;
+    }
+    const count = ctx.activeRuns.snapshot().length;
+    await ctx.activeRuns.stopAll();
+    log.info('command', 'stop-all', { count });
+    await reply(ctx, count > 0 ? `已请求停止全部 ${count} 个任务。` : '当前没有正在运行的任务。');
+    return;
+  }
+
+  if (/^\d+$/.test(target)) {
+    if (!admin) {
+      await reply(ctx, '❌ 按序号停止任务仅管理员可用。');
+      return;
+    }
+    const index = Number(target) - 1;
+    const handles = ctx.activeRuns.snapshot();
+    const handle = handles[index];
+    if (!handle) {
+      await reply(ctx, `未找到第 ${target} 个正在运行的任务（当前 ${handles.length} 个）。`);
+      return;
+    }
+    const ok = ctx.activeRuns.interruptByRunId(handle.run.runId);
+    log.info('command', 'stop-index', { index: Number(target), runId: handle.run.runId, interrupted: ok });
+    await reply(ctx, ok ? `已请求停止第 ${target} 个任务（${handle.run.runId}）。` : '该任务已结束。');
+    return;
+  }
+
+  if (target && !admin) {
     await reply(ctx, '❌ 指定 scope 停止任务仅管理员可用。');
     return;
   }
-  const scope = targetScope || ctx.scope;
+  const scope = target || ctx.scope;
   const ok = ctx.activeRuns.interrupt(scope);
   log.info('command', 'stop', {
     scope,
-    targeted: Boolean(targetScope),
+    targeted: Boolean(target),
     interrupted: ok,
   });
-  if (targetScope) {
+  if (target) {
     await reply(
       ctx,
       ok

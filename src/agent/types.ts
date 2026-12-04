@@ -51,6 +51,11 @@ export interface AgentRunOptions {
 export interface AgentRun {
   readonly runId: string;
   readonly events: AsyncIterable<AgentEvent>;
+  /**
+   * Inject an additional user message into the SAME running conversation.
+   * Returns false when the adapter/process cannot accept more input.
+   */
+  inject?(prompt: string): boolean;
   stop(): Promise<void>;
   /**
    * Wait up to `timeoutMs` for the agent process to exit on its own.

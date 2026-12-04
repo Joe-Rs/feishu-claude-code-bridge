@@ -86,6 +86,23 @@ export class ActiveRuns {
     return true;
   }
 
+  /**
+   * Interrupt one specific run by its runId (used by `/stop <n>`).
+   * Returns true if a matching active run was found.
+   */
+  interruptByRunId(runId: string): boolean {
+    for (const [scope, h] of this.handles) {
+      if (h.run.runId !== runId) continue;
+      this.handles.delete(scope);
+      h.interrupted = true;
+      void h.run.stop().catch(() => {
+        /* stop errors are non-fatal */
+      });
+      return true;
+    }
+    return false;
+  }
+
   async stopAll(): Promise<void> {
     const all = [...this.handles.values()];
     this.handles.clear();

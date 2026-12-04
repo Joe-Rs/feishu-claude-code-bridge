@@ -349,6 +349,17 @@ export default createAdapter;
 
 A missing module, a bad factory, or a throwing adapter all degrade to noop — telemetry can never stop the bridge from starting or break logging.
 
+## Interjection (same-session injection)
+
+By default a chat is still serial: messages that arrive during a run wait until the run ends. This fork adds interjection:
+
+- While a run is active, new messages are written to the running Claude process via stream-json input, so they join the **same session** instead of starting a new one or waiting for the turn to finish;
+- Up to 10 messages can be injected per run; beyond that it falls back to the normal pending queue;
+- Only adapters that implement `inject` support it (Claude Code today; Codex still queues);
+- `/stop` stops the current run; `/stop all` stops all runs (admin); `/stop <n>` stops the n-th active run (admin).
+
+> Forked from [zarazhangrui/feishu-claude-code-bridge](https://github.com/zarazhangrui/feishu-claude-code-bridge) under the MIT license.
+
 ## License
 
 [MIT](./LICENSE)

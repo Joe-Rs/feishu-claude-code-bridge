@@ -74,6 +74,8 @@ export class ClaudeAdapter implements AgentAdapter {
       '-p',
       '--output-format',
       'stream-json',
+      '--input-format',
+      'stream-json',
       '--verbose',
       '--permission-mode',
       opts.permissionMode ?? CLAUDE_DEFAULT_PERMISSION_MODE,
@@ -132,7 +134,35 @@ export class ClaudeAdapter implements AgentAdapter {
     child.stdin.on('error', (err) => {
       log.warn('agent', 'stdin-error', { message: err.message });
     });
-    child.stdin.end(opts.prompt, 'utf8');
+
+    const inputState = { sent: 0, results: 0, closed: false };
+    const writeUserMessage = (text: string): boolean => {
+      if (inputState.closed || child.exitCode !== null || child.signalCode !== null) return false;
+      try {
+        child.stdin.write(
+          JSON.stringify({
+            type: 'user',
+            message: { role: 'user', content: [{ type: 'text', text }] },
+          }) + '\n',
+          'utf8',
+        );
+        inputState.sent++;
+        return true;
+      } catch (err) {
+        log.warn('agent', 'stdin-write-failed', { message: String(err) });
+        return false;
+      }
+    };
+    const closeInput = (): void => {
+      if (inputState.closed) return;
+      inputState.closed = true;
+      try {
+        child.stdin.end();
+      } catch {
+        /* already closed */
+      }
+    };
+    writeUserMessage(opts.prompt);
 
     // Default 5s if caller didn't specify — claude often has live
     // subprocesses (lark-cli waiting for OAuth, long Bash, etc.) and the
@@ -143,8 +173,12 @@ export class ClaudeAdapter implements AgentAdapter {
 
     return {
       runId: opts.runId,
-      events: createEventStream(child, stderrChunks, () => runtimeError),
+      events: createEventStream(child, stderrChunks, () => runtimeError, inputState, closeInput),
+      inject(prompt: string): boolean {
+        return writeUserMessage(prompt);
+      },
       async stop() {
+        closeInput();
         if (child.exitCode !== null || child.signalCode !== null) return;
         log.info('agent', 'stop-sigterm', { pid: child.pid ?? null, graceMs: stopGraceMs });
         child.kill('SIGTERM');
@@ -190,6 +224,8 @@ async function* createEventStream(
   child: ClaudeChild,
   stderrChunks: Buffer[],
   getError: () => Error | null,
+  inputState: { sent: number; results: number; closed: boolean },
+  closeInput: () => void,
 ): AsyncGenerator<AgentEvent> {
   // If fork itself failed synchronously, child.pid is undefined. The 'error'
   // event (ENOENT etc.) fires in the next tick, so also check getError().
@@ -212,6 +248,7 @@ async function* createEventStream(
     }, 50);
   };
   child.once('exit', closeSilentStdout);
+  let suppressedFinalDone = false;
   try {
     for await (const line of rl) {
       sawStdout = true;
@@ -223,7 +260,26 @@ async function* createEventStream(
       } catch {
         continue;
       }
-      yield* translateEvent(parsed);
+      for (const event of translateEvent(parsed)) {
+        if (event.type === 'done') {
+          inputState.results++;
+          // 还有已注入但尚未产出 result 的用户消息：不要提前结束这一轮
+          if (inputState.results < inputState.sent) {
+            suppressedFinalDone = true;
+            continue;
+          }
+          suppressedFinalDone = false;
+          closeInput();
+          yield event;
+          continue;
+        }
+        yield event;
+      }
+    }
+    if (suppressedFinalDone) {
+      suppressedFinalDone = false;
+      closeInput();
+      yield { type: 'done', terminationReason: 'normal' };
     }
   } finally {
     if (silentExitTimer) clearTimeout(silentExitTimer);
