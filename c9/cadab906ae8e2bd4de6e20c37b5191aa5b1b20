@@ -1,0 +1,35 @@
+tests/unit/agent/adapter-system-prompt-wiring.test.ts
+  8fa5560efbf9a247 38,58,71,118-133
+src/commands/index.ts
+  8fa5560efbf9a247 850-883,887,891,894
+src/bot/active-runs.ts
+  8fa5560efbf9a247 89-105
+tests/unit/agent/claude-interjection.test.ts
+  8fa5560efbf9a247 1-141
+src/agent/claude/adapter.ts
+  8fa5560efbf9a247 77-78,137-165,176-179,181,227-228,251,263-282
+src/agent/types.ts
+  8fa5560efbf9a247 54-58
+src/bot/channel.ts
+  8fa5560efbf9a247 78-80,789-808
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.4",
+  "base_commit_sha": "c9cadab906ae8e2bd4de6e20c37b5191aa5b1b20",
+  "prompts": {
+    "8fa5560efbf9a247": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "31042c87-f37a-46b8-aa0c-738637e26f29",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "rensong",
+      "messages": [],
+      "total_additions": 1046,
+      "total_deletions": 22,
+      "accepted_lines": 5921,
+      "overriden_lines": 0
+    }
+  }
+}
