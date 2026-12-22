@@ -48,6 +48,8 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   }
 
   if (state.terminal === 'running') {
+    const interjection = interjectionStatusLine(state);
+    if (interjection) elements.push(noteMd(interjection));
     if (state.footer) elements.push(footerStatus(state.footer));
     elements.push(stopButton(options));
   }
@@ -202,6 +204,18 @@ function footerStatus(status: Exclude<FooterStatus, null>): object {
         ? '🧰 正在调用工具'
         : '✍️ 正在输出';
   return noteMd(text);
+}
+
+/**
+ * "注入 N 条 / 缓冲 M 条" live status line. Only rendered while the run is
+ * active and at least one of the counters is non-zero — a line of zeros is
+ * noise, and terminal states already summarize the whole run.
+ */
+function interjectionStatusLine(state: RunState): string | null {
+  const injected = state.injectedCount ?? 0;
+  const buffered = state.bufferedCount ?? 0;
+  if (injected <= 0 && buffered <= 0) return null;
+  return `⤵️ 已注入 ${injected} 条 / 缓冲 ${buffered} 条`;
 }
 
 function summaryText(state: RunState): string {

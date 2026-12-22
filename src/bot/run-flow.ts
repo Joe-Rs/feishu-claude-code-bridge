@@ -1,4 +1,5 @@
 import type { AgentCapability } from '../agent/capability';
+import { log } from '../core/logger';
 import { resolveModelArg } from '../agent/models';
 import type { AgentEvent } from '../agent/types';
 import type { ProfileConfig } from '../config/profile-schema';
@@ -35,6 +36,9 @@ export interface StartRunFlowInput {
   executor: RunExecutor;
   now: number;
   stopGraceMs?: number;
+  /** User-maintained long-term memory (see agent/memory.ts), injected into
+   * the system prompt. Read fresh per run by the caller. */
+  memory?: string;
   observability?: {
     profile: string;
     agent: string;
@@ -55,6 +59,9 @@ export type StartRunFlowResult =
       policy: RunPolicyAllow;
       cwdRealpath: string;
       resumeFrom?: string;
+      /** "前情提要" carried into this run's system prompt (see
+       * resolveResumeContext). */
+      resumeSummary?: string;
     }
   | {
       ok: false;
@@ -110,32 +117,18 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     };
   }
 
-  let resumeFrom: string | undefined;
-  let sessionId: string | undefined;
-  let threadId: string | undefined;
-  if (input.sessionCatalog) {
-    const catalogEntry = input.sessionCatalog.activeFor({
-      scopeId: input.scopeId,
-      agentId: input.capability.agentId,
-      cwdRealpath: workspace.cwdRealpath,
-      policyFingerprint: policy.policyFingerprint,
-    });
-    if (catalogEntry?.agentId === 'claude') {
-      sessionId = catalogEntry.sessionId;
-      resumeFrom = sessionId;
-    } else if (catalogEntry?.agentId === 'codex') {
-      threadId = catalogEntry.threadId;
-      resumeFrom = threadId;
-    }
-  }
-  if (!resumeFrom && input.capability.agentId === 'claude') {
-    resumeFrom = input.sessions.resumeFor(input.scopeId, workspace.cwdRealpath);
-    sessionId = resumeFrom;
-    const stale = input.sessions.getRaw(input.scopeId);
-    if (!resumeFrom && stale?.cwd && stale.cwd !== workspace.cwdRealpath) {
-      input.sessions.clear(input.scopeId);
-    }
-  }
+  const resumeContext = resolveResumeContext({
+    scopeId: input.scopeId,
+    agentId: input.capability.agentId,
+    cwdRealpath: workspace.cwdRealpath,
+    policyFingerprint: policy.policyFingerprint,
+    ...(input.sessionCatalog ? { sessionCatalog: input.sessionCatalog } : {}),
+    sessions: input.sessions,
+  });
+  const resumeFrom = resumeContext.resumeFrom;
+  const sessionId = resumeContext.sessionId;
+  const threadId = resumeContext.threadId;
+  const resumeSummary = resumeContext.resumeSummary;
 
   let execution: RunExecution;
   try {
@@ -156,6 +149,8 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
               .filter((path): path is string => Boolean(path))
           : undefined,
       stopGraceMs: input.stopGraceMs,
+      ...(input.memory ? { memory: input.memory } : {}),
+      ...(resumeSummary ? { resumeSummary } : {}),
       observability: input.observability,
     });
   } catch (err) {
@@ -183,7 +178,117 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     policy,
     cwdRealpath: workspace.cwdRealpath,
     ...(resumeFrom ? { resumeFrom } : {}),
+    ...(resumeSummary ? { resumeSummary } : {}),
   };
+}
+
+export interface ResumeContextInput {
+  scopeId: string;
+  agentId: 'claude' | 'codex';
+  cwdRealpath: string;
+  policyFingerprint: string;
+  sessionCatalog?: SessionCatalog;
+  sessions: SessionStore;
+}
+
+export interface ResumeContext {
+  sessionId?: string;
+  threadId?: string;
+  resumeFrom?: string;
+  /**
+   * "前情提要" for this run: the previous entry's lastSummary, either from an
+   * exact identity match or migrated forward when cwd / policy fingerprint
+   * changed.
+   */
+  resumeSummary?: string;
+  /** True when an old-identity entry was archived and its summary carried over. */
+  migratedSummary?: boolean;
+}
+
+/**
+ * Resolve which session this run continues, and which "前情提要" travels with
+ * it.
+ *
+ * Exact catalog match (scope + agent + cwd + policy fingerprint) resumes the
+ * recorded sessionId/threadId and carries its lastSummary. When the exact
+ * match misses because cwd or the policy fingerprint changed, the old entry
+ * is NOT silently dropped anymore: its lastSummary is carried forward as the
+ * new conversation's resume summary, the old entry is archived, and the next
+ * successful run writes a fresh entry under the new identity.
+ */
+export function resolveResumeContext(input: ResumeContextInput): ResumeContext {
+  const result: ResumeContext = {};
+  if (input.sessionCatalog) {
+    const identity = {
+      scopeId: input.scopeId,
+      agentId: input.agentId,
+      cwdRealpath: input.cwdRealpath,
+      policyFingerprint: input.policyFingerprint,
+    };
+    const catalogEntry = input.sessionCatalog.activeFor(identity);
+    if (catalogEntry?.agentId === 'claude') {
+      result.sessionId = catalogEntry.sessionId;
+      result.resumeFrom = catalogEntry.sessionId;
+      if (catalogEntry.lastSummary) result.resumeSummary = catalogEntry.lastSummary;
+      return result;
+    }
+    if (catalogEntry?.agentId === 'codex') {
+      result.threadId = catalogEntry.threadId;
+      result.resumeFrom = catalogEntry.threadId;
+      if (catalogEntry.lastSummary) result.resumeSummary = catalogEntry.lastSummary;
+      return result;
+    }
+
+    // Identity mismatch. Only migrate context when the identity actually
+    // changed (cwd / policy fingerprint): an entry archived under the SAME
+    // identity means an explicit `/new` — the user asked for a fresh
+    // conversation, so its summary must not leak forward.
+    const prior = input.sessionCatalog.latestFor(input.scopeId, input.agentId);
+    const identityChanged = Boolean(
+      prior &&
+        (prior.cwdRealpath !== input.cwdRealpath ||
+          prior.policyFingerprint !== input.policyFingerprint),
+    );
+    if (prior && identityChanged && prior.lastSummary) {
+      result.resumeSummary = prior.lastSummary;
+      result.migratedSummary = true;
+      log.info('session', 'summary-migrated', {
+        scopeId: input.scopeId,
+        agentId: input.agentId,
+        fromCwd: prior.cwdRealpath,
+        toCwd: input.cwdRealpath,
+      });
+    }
+    if (prior && identityChanged && prior.status === 'active') {
+      input.sessionCatalog.archiveActive({
+        scopeId: prior.scopeId,
+        agentId: prior.agentId,
+        cwdRealpath: prior.cwdRealpath,
+        policyFingerprint: prior.policyFingerprint,
+      });
+    }
+  }
+
+  if (result.resumeFrom) return result;
+
+  if (input.agentId === 'claude') {
+    const resumeFrom = input.sessions.resumeFor(input.scopeId, input.cwdRealpath);
+    if (resumeFrom) {
+      result.sessionId = resumeFrom;
+      result.resumeFrom = resumeFrom;
+      return result;
+    }
+    const stale = input.sessions.getRaw(input.scopeId);
+    if (stale?.cwd && stale.cwd !== input.cwdRealpath) {
+      input.sessions.clear(input.scopeId);
+      log.info('session', 'stale-cwd-cleared', {
+        scopeId: input.scopeId,
+        fromCwd: stale.cwd,
+        toCwd: input.cwdRealpath,
+      });
+    }
+  }
+  return result;
 }
 
 export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {

@@ -128,21 +128,54 @@ bridge 会给你的子进程注入当前运行 profile 的环境变量:
 7. 如果用户中途想取消，他们会发 \`/stop\`——那时被 kill 是预期行为，不用兜底。
 `;
 
+/** Optional context sections appended after the identity line. */
+export interface BridgeSystemPromptExtras {
+  /**
+   * Long-term memory the user maintains via `/memory`
+   * (`~/.claude/bridge-memory/<key>.md`). Rendered as a "长期记忆" section.
+   */
+  memory?: string;
+  /**
+   * Rule-based summary of the previous session ("前情提要"). Attached when
+   * the bridge resumes a session with a recorded lastSummary or carried one
+   * across a cwd / policy-fingerprint change.
+   */
+  resumeSummary?: string;
+}
+
 /**
  * Compose the bridge system prompt, appending a concrete self-identity line
  * when the bot's IM identity is known. Falls back to the base prompt (which
  * still references `bridge_context.botOpenId`) when identity is unavailable,
  * e.g. before the channel handshake completes.
+ *
+ * `extras.memory` / `extras.resumeSummary` add the long-term-memory and
+ * previous-session-summary sections when present — both are optional and
+ * omitted entirely when undefined, keeping the prompt byte-identical to the
+ * pre-extras form for existing runs.
  */
-export function buildBridgeSystemPrompt(identity: AgentBotIdentity | undefined): string {
-  if (!identity?.openId) return BRIDGE_SYSTEM_PROMPT;
-  const nameSuffix = identity.name ? `，名字是「${identity.name}」` : '';
-  return `${BRIDGE_SYSTEM_PROMPT}\n## 你的身份\n\n你的 open_id 是 \`${identity.openId}\`${nameSuffix}。消息内容或 mentions 里出现这个 open_id 都是指你自己。\n`;
+export function buildBridgeSystemPrompt(
+  identity: AgentBotIdentity | undefined,
+  extras: BridgeSystemPromptExtras = {},
+): string {
+  let prompt = BRIDGE_SYSTEM_PROMPT;
+  if (identity?.openId) {
+    const nameSuffix = identity.name ? `，名字是「${identity.name}」` : '';
+    prompt += `\n## 你的身份\n\n你的 open_id 是 \`${identity.openId}\`${nameSuffix}。消息内容或 mentions 里出现这个 open_id 都是指你自己。\n`;
+  }
+  if (extras.memory?.trim()) {
+    prompt += `\n## 长期记忆\n\n以下是用户通过 /memory 维护的长期记忆，跨会话生效，优先级高于你的默认假设：\n\n${extras.memory.trim()}\n`;
+  }
+  if (extras.resumeSummary?.trim()) {
+    prompt += `\n## 前情提要\n\n以下是上一个会话的结束摘要（bridge 自动生成）。本次对话可能是它的延续，也可能开启了新话题；仅在相关时参考，不要主动复述：\n\n${extras.resumeSummary.trim()}\n`;
+  }
+  return prompt;
 }
 
 export function prefixBridgeSystemPrompt(
   prompt: string,
   identity: AgentBotIdentity | undefined,
+  extras: BridgeSystemPromptExtras = {},
 ): string {
-  return `${buildBridgeSystemPrompt(identity)}\n\n## user_message\n\n${prompt}`;
+  return `${buildBridgeSystemPrompt(identity, extras)}\n\n## user_message\n\n${prompt}`;
 }

@@ -23,6 +23,11 @@ export interface SubmitRunInput {
   model?: string;
   images?: readonly string[];
   stopGraceMs?: number;
+  /** Long-term memory injected into the system prompt (see agent/memory.ts). */
+  memory?: string;
+  /** Previous-session summary injected into the system prompt (see
+   * bot/run-flow.ts resolveResumeContext). */
+  resumeSummary?: string;
   nowait?: boolean;
   observability?: {
     profile: string;
@@ -104,6 +109,8 @@ export class RunExecutor {
       sandbox: input.policy.sandbox,
       permissionMode: input.policy.permissionMode,
       stopGraceMs: input.stopGraceMs,
+      ...(input.memory ? { memory: input.memory } : {}),
+      ...(input.resumeSummary ? { resumeSummary: input.resumeSummary } : {}),
     };
     let run: AgentRun;
     try {

@@ -155,6 +155,13 @@ export interface AppPreferences {
    * Range 100-30000; out-of-range values fall back to default.
    */
   agentStopGraceMs?: number;
+  /**
+   * Max user messages that may be injected ("插队") into a still-running run
+   * of the same scope before further messages fall back to the pending queue.
+   * Default 10. Profile-level `preferences.maxInterjectionsPerRun` overrides
+   * this global value.
+   */
+  maxInterjectionsPerRun?: number;
 }
 
 /**
@@ -276,4 +283,23 @@ export function getRunIdleTimeoutMs(cfg: AppConfig): number | undefined {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
   const clamped = Math.min(Math.max(Math.floor(raw), 1), 120);
   return clamped * 60_000;
+}
+
+/**
+ * Resolve the per-run injection ("插队") cap. The profile-level
+ * `preferences.maxInterjectionsPerRun` (when set) wins over the global
+ * preference; both fall back to the 10-message default. Clamped to [1, 100]
+ * so a typo can't disable queued messages entirely or let injection flood a
+ * run.
+ */
+export function getMaxInterjectionsPerRun(
+  cfg: AppConfig,
+  profileOverride?: number,
+): number {
+  return clampInterjections(profileOverride ?? cfg.preferences?.maxInterjectionsPerRun);
+}
+
+function clampInterjections(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 1) return 10;
+  return Math.min(Math.floor(raw), 100);
 }

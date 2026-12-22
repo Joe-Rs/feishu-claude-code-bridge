@@ -46,6 +46,22 @@ export interface AgentRunOptions {
    * are adapter-specific.
   */
   stopGraceMs?: number;
+  /**
+   * Long-term memory maintained by the user via `/memory` (contents of
+   * `~/.claude/bridge-memory/<key>.md`). Read fresh on every run — no
+   * caching — so edits take effect on the next message. Injected into the
+   * system prompt as a "长期记忆" section. Adapters without a system-prompt
+   * injection point may ignore it.
+   */
+  memory?: string;
+  /**
+   * "前情提要" — a rule-based summary of the previous session (see
+   * session/summary.ts). Attached when the bridge resumes a session whose
+   * catalog entry carries a lastSummary, or when a cwd/policy-fingerprint
+   * change migrated the old entry's summary forward. Injected into the
+   * system prompt so the new conversation knows what happened before.
+   */
+  resumeSummary?: string;
 }
 
 export interface AgentRun {
@@ -54,6 +70,15 @@ export interface AgentRun {
   /**
    * Inject an additional user message into the SAME running conversation.
    * Returns false when the adapter/process cannot accept more input.
+   *
+   * Adapter support: Claude accepts runtime injection via its stream-json
+   * stdin protocol. Codex reads its whole prompt from stdin up front
+   * (`codex exec ... -`) and closes stdin at spawn, so the Codex adapter
+   * implements this as a **degraded no-op that returns false** — the caller
+   * (bot/channel.ts intake) then falls back to the per-scope pending queue,
+   * so the message is delivered as the next batch after the run ends and is
+   * never lost. Any new adapter must either support real injection or return
+   * false and rely on that same pending-queue fallback.
    */
   inject?(prompt: string): boolean;
   stop(): Promise<void>;

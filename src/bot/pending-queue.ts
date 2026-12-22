@@ -46,6 +46,12 @@ export class PendingQueue {
     return 1;
   }
 
+  /** Number of messages currently buffered for `scope` (0 when none). Used by
+   * the run card's "缓冲 M 条" status line and by tests. */
+  size(scope: string): number {
+    return this.map.get(scope)?.messages.length ?? 0;
+  }
+
   cancel(scope: string): NormalizedMessage[] {
     const entry = this.map.get(scope);
     if (!entry) return [];

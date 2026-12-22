@@ -4,6 +4,12 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../agent/capability';
+import {
+  appendBridgeMemory,
+  bridgeMemoryPath,
+  clearBridgeMemory,
+  readBridgeMemory,
+} from '../agent/memory';
 import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
@@ -178,6 +184,7 @@ const handlers: Record<string, Handler> = {
   '/config': handleConfig,
   '/stop': handleStop,
   '/timeout': handleTimeout,
+  '/memory': handleMemory,
   '/ps': handlePs,
   '/exit': handleExit,
   '/doctor': handleDoctor,
@@ -2113,6 +2120,69 @@ async function savePreferencesConfig(
     larkCliIdentity,
     mode,
   );
+}
+
+// ────────────── /memory — user-maintained long-term memory ──────────────
+
+/**
+ * `/memory` manages this profile's long-term memory file
+ * (`~/.claude/bridge-memory/<profile>.md`). Contents are injected into the
+ * system prompt as a "长期记忆" section on every run — read fresh each time,
+ * so a change takes effect on the very next message.
+ *
+ *   /memory            — show current memory + file path
+ *   /memory set <text> — append a line
+ *   /memory clear      — delete the file
+ */
+async function handleMemory(args: string, ctx: CommandContext): Promise<void> {
+  const key = memoryKeyForProfile(ctx);
+  const trimmed = args.trim();
+  const sub = trimmed.split(/\s+/)[0] ?? '';
+
+  if (!sub) {
+    const memory = await readBridgeMemory(key);
+    await reply(
+      ctx,
+      memory
+        ? `📝 当前长期记忆（\`${bridgeMemoryPath(key)}\`）：\n\n${memory}`
+        : `📝 当前长期记忆为空。\n\n用 \`/memory set <内容>\` 追加，\`/memory clear\` 清空。文件：\`${bridgeMemoryPath(key)}\``,
+    );
+    return;
+  }
+
+  if (sub === 'show') {
+    const memory = await readBridgeMemory(key);
+    await reply(
+      ctx,
+      memory
+        ? `📝 当前长期记忆：\n\n${memory}`
+        : '📝 当前长期记忆为空。',
+    );
+    return;
+  }
+
+  if (sub === 'set') {
+    const text = trimmed.slice(sub.length).trim();
+    if (!text) {
+      await reply(ctx, '用法：`/memory set <要记住的内容>`');
+      return;
+    }
+    const path = await appendBridgeMemory(key, text);
+    await reply(ctx, `✅ 已追加到长期记忆（\`${path}\`）。下一条消息开始生效。`);
+    return;
+  }
+
+  if (sub === 'clear') {
+    const removed = await clearBridgeMemory(key);
+    await reply(ctx, removed ? '🗑 已清空长期记忆。' : '长期记忆本来为空。');
+    return;
+  }
+
+  await reply(ctx, '用法：`/memory [show|set <内容>|clear]`');
+}
+
+function memoryKeyForProfile(ctx: CommandContext): string {
+  return ctx.controls.profile;
 }
 
 // ────────────── /meeting — in-meeting agent (智能体入会) ──────────────

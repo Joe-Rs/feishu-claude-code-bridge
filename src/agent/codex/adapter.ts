@@ -153,12 +153,36 @@ export class CodexAdapter implements AgentAdapter {
     child.stdin.on('error', (err) => {
       log.warn('agent', 'stdin-error', { message: err.message });
     });
-    child.stdin.end(prefixBridgeSystemPrompt(opts.prompt, this.botIdentity), 'utf8');
+    child.stdin.end(
+      prefixBridgeSystemPrompt(
+        opts.prompt,
+        this.botIdentity,
+        {
+          ...(opts.memory ? { memory: opts.memory } : {}),
+          ...(opts.resumeSummary ? { resumeSummary: opts.resumeSummary } : {}),
+        },
+      ),
+      'utf8',
+    );
 
     const stopGraceMs = opts.stopGraceMs ?? this.defaultStopGraceMs;
 
     return {
       runId: opts.runId,
+      // Degraded interjection support: `codex exec ... -` reads its entire
+      // prompt from stdin and we end stdin at spawn, so there is no runtime
+      // channel to append a user message through. Returning false makes the
+      // intake fall back to the per-scope pending queue — the message is
+      // delivered as the next batch after this run ends and is never lost.
+      inject(prompt: string): boolean {
+        log.warn('agent', 'inject-unsupported', {
+          runId: opts.runId,
+          agentId: 'codex',
+          chars: prompt.length,
+          reason: 'codex-reads-stdin-once',
+        });
+        return false;
+      },
       events: createEventStream(child, stderrChunks, () => runtimeError, () => stopReason),
       async stop() {
         if (child.exitCode !== null || child.signalCode !== null) return;

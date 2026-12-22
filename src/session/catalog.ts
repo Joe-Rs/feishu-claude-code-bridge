@@ -99,6 +99,21 @@ export class SessionCatalog {
     return { ...entry };
   }
 
+  /**
+   * Most recent entry for this scope + agent regardless of cwd / fingerprint /
+   * status. Used when the exact identity lookup misses (cwd or policy
+   * fingerprint changed) to carry the old entry's `lastSummary` forward as a
+   * "前情提要" instead of silently dropping the conversation context.
+   */
+  latestFor(scopeId: string, agentId: CatalogAgentId): SessionCatalogEntry | undefined {
+    let latest: SessionCatalogEntry | undefined;
+    for (const entry of this.data.values()) {
+      if (entry.scopeId !== scopeId || entry.agentId !== agentId) continue;
+      if (!latest || entry.updatedAt > latest.updatedAt) latest = entry;
+    }
+    return latest ? { ...latest } : undefined;
+  }
+
   upsertActive(input: UpsertSessionCatalogInput): SessionCatalogEntry {
     assertAgentIdentity(input);
     const key = sessionCatalogKey(input);

@@ -34,13 +34,22 @@ import {
   getAgentStopGraceMs,
   getCotMessages,
   getMaxConcurrentRuns,
+  getMaxInterjectionsPerRun,
   getMessageReplyMode,
   getRunIdleTimeoutMs,
   getShowToolCalls,
 } from '../config/schema';
 import { resolveAppSecret } from '../config/secret-resolver';
 import { log, reportMetric, withTrace } from '../core/logger';
-import { MediaCache, type LocalAttachment } from '../media/cache';
+import { readBridgeMemory } from '../agent/memory';
+import {
+  buildRunSummary,
+  createRunObservation,
+  recordRunSummary,
+  shouldRecordRunSummary,
+  type RunObservation,
+} from '../session/summary';
+import { MediaCache, type LocalAttachment, type MediaResolveOptions } from '../media/cache';
 import {
   toPolicyAttachment,
   toPromptAttachment,
@@ -65,7 +74,7 @@ import { PendingQueue } from './pending-queue';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { lookupMessageThreadId } from './thread-id';
-import { addWorkingReaction, removeReaction } from './reaction';
+import { addInjectedReaction, addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
 import type { AppPaths } from '../config/app-paths';
 import {
@@ -75,7 +84,9 @@ import {
   finalAnswerOnlyState,
 } from './cot';
 
-// 插队（interjection）计数：同一个 run 最多注入 10 条，超出回退到 pending 队列
+// 插队（interjection）计数：同一个 run 最多注入 N 条（默认 10，可经
+// preferences.maxInterjectionsPerRun 覆盖，见 getMaxInterjectionsPerRun），
+// 超出回退到 pending 队列
 const injectedCounts = new WeakMap<object, number>();
 
 const DEBOUNCE_MS = 600;
@@ -322,6 +333,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           lastRunModelByScope,
           scope,
           mode,
+          pending,
         });
       } catch (err) {
         log.fail('flush', err);
@@ -346,6 +358,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           workspaces,
           activeRuns,
           pending,
+          media,
           msg,
           controls,
           chatModeCache,
@@ -622,6 +635,7 @@ interface IntakeDeps {
   workspaces: WorkspaceStore;
   activeRuns: ActiveRuns;
   pending: PendingQueue;
+  media: MediaCache;
   msg: NormalizedMessage;
   controls: Controls;
   chatModeCache: ChatModeCache;
@@ -645,6 +659,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     workspaces,
     activeRuns,
     pending,
+    media,
     msg,
     controls,
     chatModeCache,
@@ -787,21 +802,58 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   }
 
   // 插队：当前 run 还在跑且适配器支持 inject 时，把这条消息直接注入同一会话，
-  // 不新建 session、不排队到本轮结束。每个 run 最多注入 10 条，超出回退到 pending。
+  // 不新建 session、不排队到本轮结束。注入消息与普通批量消息一样解析附件 /
+  // 引用上下文；每个 run 最多注入 maxInterjectionsPerRun（默认 10）条，
+  // 超出回退到 pending。适配器 inject 返回 false（如 codex 只读一次 stdin）
+  // 同样回退到 pending，消息不丢。
   const activeRun = activeRuns.get(scope);
   if (activeRun && !activeRun.interrupted && activeRun.run.inject) {
     const injected = injectedCounts.get(activeRun.run) ?? 0;
-    if (injected < 10) {
-      const injectPrompt = buildPrompt([emsg], [], [], [], channel.botIdentity, undefined);
-      if (activeRun.run.inject(injectPrompt)) {
+    const maxInjections = getMaxInterjectionsPerRun(
+      controls.cfg,
+      controls.profileConfig.preferences.maxInterjectionsPerRun,
+    );
+    if (injected >= maxInjections) {
+      log.info('intake', 'inject-cap-reached', {
+        scope,
+        runId: activeRun.run.runId,
+        injected,
+        maxInjections,
+      });
+    } else {
+      const injectPrompt = await buildInjectionPrompt({
+        channel,
+        media,
+        agentId: agent.id,
+        emsg,
+        mode: chatMode,
+        botIdentity: channel.botIdentity,
+        attachmentOptions: controls.profileConfig.attachments,
+      });
+      if (injectPrompt && activeRun.run.inject(injectPrompt.prompt)) {
         injectedCounts.set(activeRun.run, injected + 1);
         log.info('intake', 'injected', {
           scope,
           runId: activeRun.run.runId,
           injected: injected + 1,
           msgId: emsg.messageId,
+          attachments: injectPrompt.attachments,
+          quotes: injectPrompt.quotes,
         });
+        void addInjectedReaction(channel, emsg.messageId);
         return;
+      }
+      if (injectPrompt) {
+        // The adapter accepted the call but refused the message — a degraded
+        // inject (e.g. codex). Remember it so later messages skip the
+        // attachment/quote resolution and go straight to the queue.
+        injectUnsupportedAgents.add(agent.id);
+        log.info('intake', 'inject-refused', {
+          scope,
+          runId: activeRun.run.runId,
+          agentId: agent.id,
+          msgId: emsg.messageId,
+        });
       }
     }
   }
@@ -810,52 +862,66 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }
 
-interface RunBatchDeps {
+/**
+ * Adapters whose `inject` is a known degraded no-op (it always returns
+ * false — codex reads stdin once at spawn). Once an adapter id lands here,
+ * interjected messages skip straight to the pending queue without paying for
+ * attachment downloads / quote fetches that would be thrown away.
+ */
+const injectUnsupportedAgents = new Set<string>();
+
+/**
+ * Build the prompt for an interjected message, resolving attachments and
+ * reply-quote context the same way a queued batch would (see
+ * `resolveMessageContext`). Returns undefined when the adapter is known not
+ * to support real injection — the caller then queues the message instead.
+ */
+async function buildInjectionPrompt(input: {
   channel: LarkChannel;
-  executor: RunExecutor;
-  sessions: SessionStore;
-  sessionCatalog?: SessionCatalog;
-  workspaces: WorkspaceStore;
   media: MediaCache;
-  batch: NormalizedMessage[];
-  controls: Controls;
-  cotClient: CotClient;
-  callbackAuth?: CallbackAuth;
-  activePolicyFingerprints: Map<string, string>;
-  lastRunModelByScope: Map<string, string>;
-  scope: string;
+  agentId: string;
+  emsg: NormalizedMessage;
   mode: ChatMode;
+  botIdentity?: { openId: string; name?: string };
+  attachmentOptions: MediaResolveOptions;
+}): Promise<{ prompt: string; attachments: number; quotes: number } | undefined> {
+  if (injectUnsupportedAgents.has(input.agentId)) {
+    log.info('intake', 'inject-unsupported', {
+      scope: input.emsg.chatId,
+      agentId: input.agentId,
+      msgId: input.emsg.messageId,
+    });
+    return undefined;
+  }
+  const { attachments, quotes } = await resolveMessageContext({
+    channel: input.channel,
+    media: input.media,
+    batch: [input.emsg],
+    mode: input.mode,
+    attachmentOptions: input.attachmentOptions,
+  });
+  const prompt = buildPrompt([input.emsg], attachments, quotes, [], input.botIdentity, undefined);
+  return { prompt, attachments: attachments.length, quotes: quotes.length };
 }
 
-async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
-  const {
-    channel,
-    executor,
-    sessions,
-    sessionCatalog,
-    workspaces,
-    media,
-    batch,
-    controls,
-    cotClient,
-    callbackAuth,
-    activePolicyFingerprints,
-    lastRunModelByScope,
-    scope,
-    mode,
-  } = deps;
-  if (batch.length === 0) return;
-  const firstMsg = batch[0];
-  const lastMsg = batch[batch.length - 1];
-  if (!firstMsg || !lastMsg) return;
-
-  const chatId = firstMsg.chatId;
-  const threadId = firstMsg.threadId;
-
+/**
+ * Resolve a message batch's media attachments and reply-quote contexts.
+ * Shared by the batch flush path (runAgentBatch) and the interjection
+ * injection path, so an injected message carries the same attachments /
+ * quoted-message context a queued batch would.
+ */
+async function resolveMessageContext(input: {
+  channel: LarkChannel;
+  media: MediaCache;
+  batch: NormalizedMessage[];
+  mode: ChatMode;
+  attachmentOptions: MediaResolveOptions;
+}): Promise<{ attachments: LocalAttachment[]; quotes: QuotedContext[] }> {
+  const { channel, media, batch, mode } = input;
   const resourceItems = batch.flatMap((m) =>
     m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
   );
-  const attachments = await media.resolve(resourceItems, controls.profileConfig.attachments);
+  const attachments = await media.resolve(resourceItems, input.attachmentOptions);
   if (attachments.length > 0) {
     log.info('media', 'resolved', { count: attachments.length });
     for (const attachment of attachments) {
@@ -893,6 +959,65 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       });
     }
   }
+  return { attachments, quotes };
+}
+
+interface RunBatchDeps {
+  channel: LarkChannel;
+  executor: RunExecutor;
+  sessions: SessionStore;
+  sessionCatalog?: SessionCatalog;
+  workspaces: WorkspaceStore;
+  media: MediaCache;
+  batch: NormalizedMessage[];
+  controls: Controls;
+  cotClient: CotClient;
+  callbackAuth?: CallbackAuth;
+  activePolicyFingerprints: Map<string, string>;
+  lastRunModelByScope: Map<string, string>;
+  scope: string;
+  mode: ChatMode;
+  /** Pending-queue owner (startChannel's instance) — read for the run card's
+   * "缓冲 M 条" live counter. */
+  pending: PendingQueue;
+}
+
+async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
+  const {
+    channel,
+    executor,
+    sessions,
+    sessionCatalog,
+    workspaces,
+    media,
+    batch,
+    controls,
+    cotClient,
+    callbackAuth,
+    activePolicyFingerprints,
+    lastRunModelByScope,
+    scope,
+    mode,
+    pending,
+  } = deps;
+  if (batch.length === 0) return;
+  const firstMsg = batch[0];
+  const lastMsg = batch[batch.length - 1];
+  if (!firstMsg || !lastMsg) return;
+
+  const chatId = firstMsg.chatId;
+  const threadId = firstMsg.threadId;
+
+  // Attachments + reply-quote context, shared with the interjection injection
+  // path (resolveMessageContext) so both entry points feed the agent the same
+  // shape of context.
+  const { attachments, quotes } = await resolveMessageContext({
+    channel,
+    media,
+    batch,
+    mode,
+    attachmentOptions: controls.profileConfig.attachments,
+  });
 
   // Topic upstream context. When the bot is pulled into a topic for the FIRST
   // time (no session yet for this scope), the topic's earlier messages — the
@@ -902,6 +1027,15 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // resumed session, so we skip the fetch there.
   let topicContext: QuotedContext[] = [];
   if (mode === 'topic' && threadId && !sessions.getRaw(scope)) {
+    // Exclude the triggering messages and any explicit reply-quotes (both
+    // re-derived here — resolveMessageContext owns the shared resolution) so
+    // they aren't duplicated in the topic context.
+    const batchIds = new Set(batch.map((m) => m.messageId));
+    const quoteTargets = new Set(
+      batch
+        .map((m) => replyQuoteTargetForMessage(m, mode))
+        .filter((id): id is string => Boolean(id)),
+    );
     const exclude = new Set([...batchIds, ...quoteTargets]);
     topicContext = await fetchTopicContext(channel, threadId, {
       maxMessages: 40,
@@ -945,6 +1079,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     channel.botIdentity,
     extraInstructions,
   );
+
+  // Long-term memory (user-maintained via /memory). Read fresh per run —
+  // never cached — so an edit takes effect on the very next message.
+  const memory = await readBridgeMemory(controls.profile);
   log.info('prompt', 'built', {
     promptChars: prompt.length,
     quotes: quotes.length,
@@ -996,6 +1134,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     executor,
     now: Date.now(),
     stopGraceMs: getAgentStopGraceMs(controls.cfg),
+    // Read fresh on every run — no caching — so /memory edits take effect on
+    // the next message.
+    ...(memory ? { memory } : {}),
     observability: {
       profile: controls.profile,
       agent: capability.agentId,
@@ -1096,6 +1237,15 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const reactionPromise =
     cotEnabled || replyMode === 'card' ? undefined : addWorkingReaction(channel, lastMsg.messageId);
 
+  // Summary collector for this run — observes the same event stream the
+  // renderers consume; evaluated in `finally` to write catalog lastSummary.
+  const runObservation = createRunObservation();
+  // Live "注入 N 条 / 缓冲 M 条" counters for the run card.
+  const cardStats = (): { injectedCount?: number; bufferedCount?: number } => ({
+    injectedCount: injectedCounts.get(handle.run) ?? 0,
+    bufferedCount: pending.size(scope),
+  });
+
   try {
     if (cotEnabled) {
       const cotPublisher = new CotPublisher({
@@ -1122,6 +1272,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           idleTimeoutMs,
           recordSession,
           async () => {},
+          runObservation.observe,
         );
         await cotDone;
         if (cotPublisher.degradedReason) {
@@ -1163,7 +1314,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
                 producerStarted = true;
                 if (progress.abandoned()) return;
                 cardCtrl = ctrl;
-                await ctrl.update(renderCard(filterForPrefs(latestState), cardRenderOptions));
+                await ctrl.update(
+                  renderCard(
+                    { ...filterForPrefs(latestState), ...cardStats() },
+                    cardRenderOptions,
+                  ),
+                );
                 await renderDone;
               },
             },
@@ -1181,9 +1337,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           latestState = state;
           if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
           if (cardCtrl) {
-            await cardCtrl.update(renderCard(filterForPrefs(state), cardRenderOptions));
+            await cardCtrl.update(
+              renderCard({ ...filterForPrefs(state), ...cardStats() }, cardRenderOptions),
+            );
           }
         },
+        runObservation.observe,
       );
       try {
         await awaitRenderAwareStream({
@@ -1229,7 +1388,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
               producerStarted = true;
               if (progress.abandoned()) return;
               markdownCtrl = ctrl;
-              await ctrl.setContent(renderText(filterForPrefs(latestState)));
+              await ctrl.setContent(
+                renderText({ ...filterForPrefs(latestState), ...cardStats() }),
+              );
               await renderDone;
             },
           },
@@ -1246,9 +1407,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           latestState = state;
           if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
           if (markdownCtrl) {
-            await markdownCtrl.setContent(renderText(filterForPrefs(state)));
+            await markdownCtrl.setContent(
+              renderText({ ...filterForPrefs(state), ...cardStats() }),
+            );
           }
         },
+        runObservation.observe,
       );
       try {
         await awaitRenderAwareStream({
@@ -1291,6 +1455,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         idleTimeoutMs,
         recordSession,
         async () => {},
+        runObservation.observe,
       );
       await sendFinalReply({
         channel,
@@ -1310,7 +1475,60 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } finally {
     activePolicyFingerprints.delete(scope);
     scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise);
+    recordRunSummaryIfEarned({
+      ...(sessionCatalog ? { sessionCatalog } : {}),
+      capability,
+      scopeId: scope,
+      cwdRealpath: flow.cwdRealpath,
+      policyFingerprint: flow.policy.policyFingerprint,
+      observation: runObservation,
+      userMessages: batch.length,
+      cwd: flow.cwdRealpath,
+    });
   }
+}
+
+/**
+ * Write this run's "前情提要" onto its session-catalog entry. Fires only when
+ * the run finished cleanly and did enough work to be worth remembering (see
+ * shouldRecordRunSummary); a catalog with no active entry for this exact
+ * identity is skipped — the summary belongs to the session that produced it.
+ */
+function recordRunSummaryIfEarned(input: {
+  sessionCatalog?: SessionCatalog;
+  capability: { agentId: 'claude' | 'codex' };
+  scopeId: string;
+  cwdRealpath: string;
+  policyFingerprint: string;
+  observation: RunObservation;
+  userMessages: number;
+  cwd: string;
+}): void {
+  if (!input.sessionCatalog) return;
+  const snapshot = input.observation.snapshot();
+  if (!shouldRecordRunSummary(snapshot)) return;
+  const entry = input.sessionCatalog.activeFor({
+    scopeId: input.scopeId,
+    agentId: input.capability.agentId,
+    cwdRealpath: input.cwdRealpath,
+    policyFingerprint: input.policyFingerprint,
+  });
+  if (!entry) return;
+  recordRunSummary({
+    sessionCatalog: input.sessionCatalog,
+    entry,
+    summary: buildRunSummary({
+      snapshot,
+      userMessages: input.userMessages,
+      cwd: input.cwd,
+    }),
+  });
+  log.info('session-summary', 'recorded', {
+    scope: input.scopeId,
+    agentId: input.capability.agentId,
+    toolCalls: snapshot.toolCalls,
+    summaryChars: snapshot.lastAssistantText.length,
+  });
 }
 
 interface LazyProgressStream {
@@ -1577,6 +1795,7 @@ async function processAgentStream(
   idleTimeoutMs: number | undefined,
   recordSession: (event: AgentEvent) => void,
   flush: (state: RunState) => Promise<void>,
+  observe?: (event: AgentEvent) => void,
 ): Promise<RunState> {
   const runStart = Date.now();
   let state: RunState = initialState;
@@ -1617,6 +1836,10 @@ async function processAgentStream(
   try {
     for await (const evt of events) {
       if (handle.interrupted) break;
+
+      // Feed the run-summary collector before anything else so it sees every
+      // event the renderers see, regardless of reply mode / early breaks.
+      observe?.(evt);
 
       // Track tool flight before re-arming the idle timer so the arm step
       // sees the correct set size. tool_use opens a window; tool_result

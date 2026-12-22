@@ -27,6 +27,12 @@ export interface RunState {
   /** Set when terminal === 'idle_timeout' — how long claude was idle before
    * the watchdog gave up (so the message can say "N 分钟无响应"). */
   idleTimeoutMinutes?: number;
+  /** User messages injected ("插队") into this still-running run so far.
+   * Populated by the channel at flush time; rendered while the run is live. */
+  injectedCount?: number;
+  /** Messages currently buffered in the pending queue for this scope,
+   * waiting for the run to end. Populated at flush time. */
+  bufferedCount?: number;
 }
 
 export const initialState: RunState = {

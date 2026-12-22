@@ -29,6 +29,29 @@ export async function addWorkingReaction(
   }
 }
 
+/**
+ * Add a "已注入" receipt (DONE emoji) to a message that was just interjected
+ * into a running conversation, so the user can tell at a glance it reached
+ * the agent mid-run instead of being queued. Best-effort like
+ * {@link addWorkingReaction} — never throws, never blocks the intake path.
+ */
+export async function addInjectedReaction(
+  channel: LarkChannel,
+  messageId: string,
+): Promise<string | undefined> {
+  try {
+    const id = await channel.addReaction(messageId, 'DONE');
+    if (id) log.info('reaction', 'injected-added', { messageId, reactionId: id });
+    return id;
+  } catch (err) {
+    log.warn('reaction', 'injected-add-failed', {
+      messageId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  }
+}
+
 /** Remove a previously-added reaction. Tolerates errors silently — best
  * effort cleanup; a leftover reaction is harmless. */
 export async function removeReaction(
